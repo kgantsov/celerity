@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"sync"
 	"testing"
@@ -264,6 +265,29 @@ func TestWorker_retryRepublishFails_workerStops(t *testing.T) {
 				delivery.AssertNotCalled(t, "Nack", mock.Anything)
 				mb.AssertNumberOfCalls(t, "SetResult", 1)
 			}
+		})
+	}
+}
+
+// A message that cannot be parsed would fail again on redelivery, so it is
+// rejected; left unacked it would hold a prefetch slot for good.
+func TestWorker_unparseableMessageIsRejected(t *testing.T) {
+	for _, acksLate := range []bool{true, false} {
+		t.Run(fmt.Sprintf("acks late %v", acksLate), func(t *testing.T) {
+			delivery := &MockDelivery{}
+			delivery.On("Reject").Return(nil)
+			msg := &broker.RawMessage{
+				Headers:  map[string]any{"id": "test-id", "task": "add"},
+				Body:     []byte("not json"),
+				Delivery: delivery,
+			}
+
+			runWorkerJob(t, registry.NewTaskRegistry(slog.Default()), msg,
+				WorkerConfig{Count: 1, AcksLate: acksLate}, &MockBroker{}, &MockBackend{})
+
+			delivery.AssertCalled(t, "Reject")
+			delivery.AssertNotCalled(t, "Ack", mock.Anything)
+			delivery.AssertNotCalled(t, "Nack", mock.Anything)
 		})
 	}
 }

@@ -21,6 +21,10 @@ func (d *RabbitMQDelivery) Nack(multiple bool) error {
 	return d.delivery.Nack(multiple, true)
 }
 
+func (d *RabbitMQDelivery) Reject() error {
+	return d.delivery.Reject(false)
+}
+
 type RawMessage struct {
 	Queue       string
 	Headers     map[string]any

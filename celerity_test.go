@@ -131,6 +131,10 @@ func (m *mockDelivery) Nack(multiple bool) error {
 	return m.Called(multiple).Error(0)
 }
 
+func (m *mockDelivery) Reject() error {
+	return m.Called().Error(0)
+}
+
 func (m *mockDelivery) SetAcksLate(acksLate bool) {
 	m.Called(acksLate)
 }

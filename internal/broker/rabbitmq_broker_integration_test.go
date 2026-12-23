@@ -536,3 +536,99 @@ func TestRabbitMQBroker_PublishMessage_abandonedWhileQueuedIsNotSent(t *testing.
 		return err == nil && info.Messages > 0
 	}, 500*time.Millisecond, 50*time.Millisecond, "the abandoned publish was sent")
 }
+
+// newConsumer starts a broker consuming queue as a throwaway user, with
+// consumerRetryDelay set to retryDelay for the test.
+func newConsumer(t *testing.T, queue string, retryDelay time.Duration) *RabbitMQBroker {
+	t.Helper()
+	delay := consumerRetryDelay
+	consumerRetryDelay = retryDelay
+	t.Cleanup(func() { consumerRetryDelay = delay }) // runs after Close below
+
+	_, userURL := testUser(t)
+	b := NewRabbitMQBroker(context.Background(), slog.Default(), BrokerConfig{
+		URL: userURL, Queues: []string{queue}, PrefetchCount: 1,
+	})
+	b.Start()
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		b.Close(ctx)
+	})
+	return b
+}
+
+// consumeOne waits for the next message b consumes and acks it.
+func consumeOne(t *testing.T, b *RabbitMQBroker) *RawMessage {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	msg, err := b.GetMessage(ctx)
+	require.NoError(t, err)
+	require.NoError(t, msg.Delivery.Ack(false))
+	return msg
+}
+
+func publishTo(t *testing.T, admin *amqp.Channel, queue, body string) {
+	t.Helper()
+	require.NoError(t, admin.PublishWithContext(t.Context(), "", queue, false, false,
+		amqp.Publishing{Body: []byte(body)}))
+}
+
+// RabbitMQ cancels a consumer when its queue is deleted. The consumer then
+// subscribes again on the same channel, which stays open so that deliveries
+// in flight can still be acked, instead of abandoning it.
+func TestRabbitMQBroker_consume_cancelledConsumerSubscribesAgainOnItsChannel(t *testing.T) {
+	q := testQueue(t)
+	admin := adminChannel(t)
+	_, err := admin.QueueDeclare(q, true, false, false, false, nil)
+	require.NoError(t, err)
+	b := newConsumer(t, q, 500*time.Millisecond)
+
+	publishTo(t, admin, q, "before")
+	assert.Equal(t, "before", string(consumeOne(t, b).Body))
+
+	// Delete and recreate the queue before the consumer subscribes again.
+	_, err = admin.QueueDelete(q, false, false, false)
+	require.NoError(t, err)
+	_, err = admin.QueueDeclare(q, true, false, false, false, nil)
+	require.NoError(t, err)
+
+	publishTo(t, admin, q, "after")
+	assert.Equal(t, "after", string(consumeOne(t, b).Body))
+	assert.EqualValues(t, 1, b.consumerChannelsOpened.Load(), "subscribed again on the same channel")
+}
+
+// A consumer whose queue is missing keeps retrying at its delay, without a
+// hot loop, and starts consuming once the queue exists.
+func TestRabbitMQBroker_consume_missingQueueIsRetried(t *testing.T) {
+	q := testQueue(t) // not declared yet
+	admin := adminChannel(t)
+	b := newConsumer(t, q, 200*time.Millisecond)
+
+	time.Sleep(time.Second)
+	// Each failed subscribe closes its channel (404), so each retry opens one.
+	opened := b.consumerChannelsOpened.Load()
+	assert.GreaterOrEqual(t, opened, int64(2), "retried")
+	assert.LessOrEqual(t, opened, int64(8), "waits between attempts")
+
+	_, err := admin.QueueDeclare(q, true, false, false, false, nil)
+	require.NoError(t, err)
+	publishTo(t, admin, q, "hello")
+	assert.Equal(t, "hello", string(consumeOne(t, b).Body))
+}
+
+// Close does not wait out a consumer's retry delay.
+func TestRabbitMQBroker_Close_doesNotWaitForConsumerRetry(t *testing.T) {
+	q := testQueue(t) // never declared: the consumer keeps retrying
+	b := newConsumer(t, q, 30*time.Second)
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		assert.GreaterOrEqual(c, b.consumerChannelsOpened.Load(), int64(1))
+	}, 5*time.Second, 20*time.Millisecond, "consumer did not start")
+	time.Sleep(100 * time.Millisecond) // let it fail and start waiting
+
+	start := time.Now()
+	b.Close(context.Background())
+
+	assert.Less(t, time.Since(start), time.Second, "Close waited for the retry delay")
+}

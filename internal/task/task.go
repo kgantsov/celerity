@@ -2,7 +2,11 @@ package task
 
 type Deliverable interface {
 	Ack(multiple bool) error
+	// Nack returns the message to its queue for redelivery.
 	Nack(multiple bool) error
+	// Reject drops the message, or dead-letters it when the queue has a
+	// dead-letter exchange, without redelivery.
+	Reject() error
 }
 
 // Retryable is implemented by errors that want to be retried. The worker

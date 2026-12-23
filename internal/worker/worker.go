@@ -78,7 +78,15 @@ func (w *Worker) Start(ctx context.Context) {
 
 				tk, err := w.proto.ToTask(msg)
 				if err != nil {
-					w.logger.Error("failed to parse message", "err", err)
+					// It cannot succeed on redelivery either. Left unacked, it
+					// would hold a prefetch slot until the channel closed, and
+					// enough of them would stop the queue's consumer.
+					w.logger.Error("failed to parse message, rejecting it", "err", err)
+					if msg.Delivery != nil {
+						if err := msg.Delivery.Reject(); err != nil {
+							w.logger.Error("failed to reject message", "err", err)
+						}
+					}
 					job.GetWaitGroup().Done()
 					continue
 				}

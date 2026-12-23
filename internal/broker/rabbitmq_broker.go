@@ -45,6 +45,10 @@ type RabbitMQBroker struct {
 	declared       map[string]struct{} // queues declared on pubCh, like kombu's maybe_declare cache
 	channelsOpened int                 // publish channels opened; tests check reuse with it
 
+	// consumerChannelsOpened counts consumer channels opened; tests check
+	// with it that a cancelled consumer subscribes again on its channel.
+	consumerChannelsOpened atomic.Int64
+
 	// blockedConn is the connection RabbitMQ is blocking during a memory or
 	// disk alarm, nil when none is, so that publishes fail fast with
 	// ErrBlocked instead of hanging on a socket RabbitMQ has stopped reading.
@@ -474,92 +478,181 @@ func (b *RabbitMQBroker) manageConnection(conn *amqp.Connection) {
 	}
 }
 
+// consumeWorker consumes queueName on conn until ctx ends (Close) or the
+// caller stops consuming (parentCtx), opening a new channel whenever the
+// current one closes.
 func (b *RabbitMQBroker) consumeWorker(
 	ctx context.Context, wg *sync.WaitGroup, conn *amqp.Connection, queueName string,
 ) {
 	defer wg.Done()
 
-	for {
-		// Check stop/close before opening a new channel.
-		select {
-		case <-ctx.Done():
-			return
-		case <-b.parentCtx.Done():
-			return
-		default:
-		}
-
-		ch, err := conn.Channel()
+	for !b.stopped(ctx) {
+		ch, err := b.openConsumerChannel(conn)
 		if err != nil {
-			b.logger.Error("failed to open channel, retrying in 2s", "queue", queueName, "err", err)
-			select {
-			case <-ctx.Done():
+			b.logger.Error("failed to open consumer channel, retrying",
+				"queue", queueName, "in", consumerRetryDelay, "err", err)
+			if !b.sleep(ctx, consumerRetryDelay) {
 				return
-			case <-b.parentCtx.Done():
-				return
-			case <-time.After(2 * time.Second):
-				continue
 			}
-		}
-
-		ch.Qos(b.config.PrefetchCount, 0, false)
-
-		msgs, err := ch.Consume(queueName, "", false, false, false, false, nil)
-		if err != nil {
-			ch.Close()
-			time.Sleep(2 * time.Second)
 			continue
 		}
+		if !b.consume(ctx, ch, queueName) {
+			return
+		}
+	}
+}
 
-		chClose := ch.NotifyClose(make(chan *amqp.Error, 1))
+// consumerRetryDelay is how long a consumer waits before trying again after
+// failing to open its channel or to subscribe, and before subscribing again
+// after RabbitMQ cancels its subscription. A variable so that tests can
+// shorten it.
+var consumerRetryDelay = 2 * time.Second
+
+// openConsumerChannel opens a channel on conn with the configured prefetch
+// count.
+func (b *RabbitMQBroker) openConsumerChannel(conn *amqp.Connection) (*amqp.Channel, error) {
+	ch, err := conn.Channel()
+	if err != nil {
+		return nil, err
+	}
+	if err := ch.Qos(b.config.PrefetchCount, 0, false); err != nil {
+		_ = ch.Close()
+		return nil, fmt.Errorf("set prefetch count: %w", err)
+	}
+	b.consumerChannelsOpened.Add(1)
+	return ch, nil
+}
+
+// consume subscribes to queueName on ch and hands its deliveries to msgChan.
+// It returns true once ch has closed, for the caller to open a new channel,
+// and false when the broker stops.
+//
+// When RabbitMQ cancels the subscription (for example because the queue was
+// deleted), the library closes the deliveries channel but ch stays open.
+// consume then subscribes again on ch rather than on a new channel: the
+// deliveries workers are still processing can only be acked on ch, and
+// abandoning it would leak it until the connection closes.
+func (b *RabbitMQBroker) consume(ctx context.Context, ch *amqp.Channel, queueName string) bool {
+	chClose := ch.NotifyClose(make(chan *amqp.Error, 1))
+	for {
+		msgs, err := ch.Consume(queueName, "", false, false, false, false, nil)
+		if err != nil {
+			// A refusal, such as a missing queue, closes ch; then the caller
+			// opens a new one after this wait.
+			b.logger.Error("failed to start consumer, retrying",
+				"queue", queueName, "in", consumerRetryDelay, "err", err)
+			if !b.sleep(ctx, consumerRetryDelay) {
+				return b.stop(ctx, ch)
+			}
+			if ch.IsClosed() {
+				return true
+			}
+			continue
+		}
 		b.logger.Info("consumer started", "queue", queueName)
 
-	consumeLoop:
-		for {
+		cont, cancelled := b.dispatch(ctx, ch, chClose, msgs, queueName)
+		if !cancelled {
+			return cont
+		}
+		b.logger.Warn("RabbitMQ cancelled the consumer, subscribing again",
+			"queue", queueName, "in", consumerRetryDelay)
+		if !b.sleep(ctx, consumerRetryDelay) {
+			return b.stop(ctx, ch)
+		}
+	}
+}
+
+// dispatch hands msgs to msgChan until the subscription ends. cancelled
+// reports that RabbitMQ cancelled the subscription while ch stayed open;
+// otherwise cont is consume's result: true once ch has closed, false when the
+// broker stops.
+func (b *RabbitMQBroker) dispatch(
+	ctx context.Context, ch *amqp.Channel, chClose <-chan *amqp.Error,
+	msgs <-chan amqp.Delivery, queueName string,
+) (cont, cancelled bool) {
+	for {
+		select {
+		case <-ctx.Done():
+			return b.stop(ctx, ch), false
+		case <-b.parentCtx.Done():
+			return b.stop(ctx, ch), false
+		case err := <-chClose:
+			b.logger.Warn("channel closed, rebuilding", "queue", queueName, "err", err)
+			return true, false
+		case msg, ok := <-msgs:
+			if !ok {
+				// The library also closes msgs when ch closes: then chClose
+				// fires too, and ch reports closed.
+				if ch.IsClosed() {
+					return true, false
+				}
+				return false, true
+			}
+			b.logger.Debug("received message", "queue", queueName, "body", string(msg.Body))
+
+			rawMsg := &RawMessage{
+				Queue:         queueName,
+				Headers:       msg.Headers,
+				Body:          msg.Body,
+				ContentType:   msg.ContentType,
+				ReplyTo:       msg.ReplyTo,
+				CorrelationID: msg.CorrelationId,
+				Delivery:      &RabbitMQDelivery{delivery: msg},
+			}
+
 			select {
+			case b.msgChan <- rawMsg:
 			case <-ctx.Done():
-				// Explicit Close() — shut down the channel.
-				ch.Close()
-				return
+				msg.Nack(false, true)
+				return b.stop(ctx, ch), false
 			case <-b.parentCtx.Done():
-				// Caller is stopping consumption (e.g. Ctrl+C). Do NOT close
-				// the channel: it must stay open so workers can ack/nack the
-				// deliveries they already picked up.
-				return
-			case err := <-chClose:
-				b.logger.Warn("channel closed, rebuilding", "queue", queueName, "err", err)
-				break consumeLoop
-			case msg, ok := <-msgs:
-				if !ok {
-					break consumeLoop
-				}
-				b.logger.Debug("received message", "queue", queueName, "body", string(msg.Body))
-
-				rawMsg := &RawMessage{
-					Queue:         queueName,
-					Headers:       msg.Headers,
-					Body:          msg.Body,
-					ContentType:   msg.ContentType,
-					ReplyTo:       msg.ReplyTo,
-					CorrelationID: msg.CorrelationId,
-					Delivery:      &RabbitMQDelivery{delivery: msg},
-				}
-
-				select {
-				case b.msgChan <- rawMsg:
-				case <-ctx.Done():
-					msg.Nack(false, true)
-					ch.Close()
-					return
-				case <-b.parentCtx.Done():
-					// Nack this specific message so RabbitMQ requeues it;
-					// don't close the channel (same reason as above).
-					msg.Nack(false, true)
-					return
-				case <-chClose:
-					break consumeLoop
-				}
+				// Nack this message so RabbitMQ requeues it.
+				msg.Nack(false, true)
+				return b.stop(ctx, ch), false
+			case <-chClose:
+				return true, false
 			}
 		}
 	}
+}
+
+// stopped reports whether the broker is closing (ctx) or the caller has
+// stopped consuming (parentCtx).
+func (b *RabbitMQBroker) stopped(ctx context.Context) bool {
+	select {
+	case <-ctx.Done():
+		return true
+	case <-b.parentCtx.Done():
+		return true
+	default:
+		return false
+	}
+}
+
+// sleep waits for d and reports true, or reports false as soon as the broker
+// stops.
+func (b *RabbitMQBroker) sleep(ctx context.Context, d time.Duration) bool {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-b.parentCtx.Done():
+		return false
+	case <-t.C:
+		return true
+	}
+}
+
+// stop ends a consumer's use of ch and returns false, for consume to report
+// that the broker stopped. On Close (ctx) it closes ch. When the caller only
+// stopped consuming (parentCtx), ch stays open so that workers can still ack
+// or nack the deliveries they picked up; Close closes it with the
+// connection.
+func (b *RabbitMQBroker) stop(ctx context.Context, ch *amqp.Channel) bool {
+	if ctx.Err() != nil {
+		_ = ch.Close()
+	}
+	return false
 }

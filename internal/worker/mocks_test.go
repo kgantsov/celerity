@@ -23,6 +23,11 @@ func (m *MockDelivery) Nack(multiple bool) error {
 	return args.Error(0)
 }
 
+func (m *MockDelivery) Reject() error {
+	args := m.Called()
+	return args.Error(0)
+}
+
 // testRetryError implements task.Retryable for use in worker tests, avoiding
 // a circular import on the celerity root package.
 type testRetryError struct {
