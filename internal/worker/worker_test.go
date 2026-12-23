@@ -159,14 +159,113 @@ func TestWorker_businessErrorRetries(t *testing.T) {
 	delivery.On("Ack", false).Return(nil)
 
 	b := &MockBroker{}
-	b.On("PublishMessage", mock.Anything).Return(nil)
+	b.On("PublishMessage", mock.Anything, mock.Anything).Return(nil)
 
 	msg := newTestMsg(t, "fail", []any{}, map[string]any{}, delivery, "", "", 0)
 	runWorkerJob(t, reg, msg, WorkerConfig{Count: 1, AcksLate: true}, b, &MockBackend{})
 
-	b.AssertCalled(t, "PublishMessage", mock.Anything)
+	b.AssertCalled(t, "PublishMessage", mock.Anything, mock.Anything)
 	delivery.AssertCalled(t, "Ack", false)
 	delivery.AssertNotCalled(t, "Nack", mock.Anything)
+}
+
+// shortRepublishBackoff makes republish attempts follow each other quickly.
+func shortRepublishBackoff(t *testing.T) {
+	t.Helper()
+	backoff, maxBackoff := republishBackoff, republishMaxBackoff
+	republishBackoff, republishMaxBackoff = time.Millisecond, 4*time.Millisecond
+	t.Cleanup(func() { republishBackoff, republishMaxBackoff = backoff, maxBackoff })
+}
+
+// A retry that could not be republished is not lost: the republish is tried
+// again until it succeeds, without requeueing (and so re-running) the task.
+func TestWorker_retryRepublishFails_triesAgainUntilItSucceeds(t *testing.T) {
+	shortRepublishBackoff(t)
+	reg := registry.NewTaskRegistry(slog.Default())
+	retryErr := &testRetryError{err: errors.New("transient"), maxRetries: 3}
+	require.NoError(t, reg.Register("fail", func() error { return retryErr }, []string{}))
+
+	delivery := &MockDelivery{}
+	delivery.On("Ack", false).Return(nil)
+	b := &MockBroker{}
+	var pubCtx context.Context
+	b.On("PublishMessage", mock.Anything, mock.Anything).Return(broker.ErrBlocked).Twice()
+	b.On("PublishMessage", mock.Anything, mock.Anything).
+		Run(func(args mock.Arguments) { pubCtx = args.Get(0).(context.Context) }).
+		Return(nil).Once()
+	mb := &MockBackend{}
+
+	msg := newTestMsg(t, "fail", []any{}, map[string]any{}, delivery, "test-id", "corr-id", 0)
+	runWorkerJob(t, reg, msg, WorkerConfig{Count: 1, AcksLate: true}, b, mb)
+
+	b.AssertNumberOfCalls(t, "PublishMessage", 3)
+	delivery.AssertCalled(t, "Ack", false)
+	delivery.AssertNotCalled(t, "Nack", mock.Anything)
+	mb.AssertNotCalled(t, "SetResult", mock.Anything, mock.Anything, mock.Anything, mock.Anything)
+	require.NotNil(t, pubCtx)
+	_, hasDeadline := pubCtx.Deadline()
+	assert.True(t, hasDeadline, "each attempt is bounded")
+}
+
+// When the worker stops before the republish succeeds, the task is requeued
+// with AcksLate, and ends in a FAILURE result without it (it was acked
+// before execution).
+func TestWorker_retryRepublishFails_workerStops(t *testing.T) {
+	tests := []struct {
+		name     string
+		acksLate bool
+	}{
+		{"acks late: requeued", true},
+		{"acks early: FAILURE result", false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			shortRepublishBackoff(t)
+			reg := registry.NewTaskRegistry(slog.Default())
+			retryErr := &testRetryError{err: errors.New("transient"), maxRetries: 3}
+			require.NoError(t, reg.Register("fail", func() error { return retryErr }, []string{}))
+
+			delivery := &MockDelivery{}
+			delivery.On("Ack", false).Return(nil)
+			delivery.On("Nack", false).Return(nil)
+			attempted := make(chan struct{}, 1)
+			b := &MockBroker{}
+			b.On("PublishMessage", mock.Anything, mock.Anything).
+				Run(func(mock.Arguments) {
+					select {
+					case attempted <- struct{}{}:
+					default:
+					}
+				}).
+				Return(broker.ErrNotConnected)
+			mb := &MockBackend{}
+			mb.On("SetResult", mock.Anything, "corr-id", mock.Anything, mock.Anything).Return(nil)
+
+			proto, err := celery.NewProtocol(slog.Default(), "2.0")
+			require.NoError(t, err)
+			pool := make(chan chan Job, 1)
+			w := NewWorker(slog.Default(), reg, pool, WorkerConfig{Count: 1, AcksLate: tt.acksLate}, b, mb, proto)
+			w.Start(context.Background())
+			var wg sync.WaitGroup
+			wg.Add(1)
+			jobCh := <-pool
+			jobCh <- NewJob(newTestMsg(t, "fail", []any{}, map[string]any{}, delivery, "test-id", "corr-id", 0), &wg)
+
+			<-attempted
+			w.Stop()
+			wg.Wait()
+
+			if tt.acksLate {
+				delivery.AssertCalled(t, "Nack", false)
+				delivery.AssertNotCalled(t, "Ack", mock.Anything)
+				mb.AssertNotCalled(t, "SetResult", mock.Anything, mock.Anything, mock.Anything, mock.Anything)
+			} else {
+				delivery.AssertNumberOfCalls(t, "Ack", 1) // before execution
+				delivery.AssertNotCalled(t, "Nack", mock.Anything)
+				mb.AssertNumberOfCalls(t, "SetResult", 1)
+			}
+		})
+	}
 }
 
 // AcksLate=false: delivery is acked before execution regardless of outcome.
@@ -307,11 +406,11 @@ func TestWorker_doesNotPublishResultDuringRetry(t *testing.T) {
 	delivery.On("Ack", false).Return(nil)
 
 	b := &MockBroker{}
-	b.On("PublishMessage", mock.Anything).Return(nil)
+	b.On("PublishMessage", mock.Anything, mock.Anything).Return(nil)
 
 	msg := newTestMsg(t, "fail", []any{}, map[string]any{}, delivery, "test-id", "corr-id-789", 0)
 	runWorkerJob(t, reg, msg, WorkerConfig{Count: 1, AcksLate: true}, b, &MockBackend{})
 
-	b.AssertCalled(t, "PublishMessage", mock.Anything)
+	b.AssertCalled(t, "PublishMessage", mock.Anything, mock.Anything)
 	b.AssertNumberOfCalls(t, "PublishMessage", 1)
 }

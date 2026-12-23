@@ -2,6 +2,7 @@ package celerity
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	neturl "net/url"
@@ -11,6 +12,7 @@ import (
 	"github.com/kgantsov/celerity/internal/backend"
 	"github.com/kgantsov/celerity/internal/broker"
 	"github.com/kgantsov/celerity/internal/protocol/celery"
+	"github.com/kgantsov/celerity/internal/redact"
 	internaltask "github.com/kgantsov/celerity/internal/task"
 )
 
@@ -38,12 +40,17 @@ type Task struct {
 // Client publishes tasks to a broker. It does not consume any queues.
 // Create one with NewClient, call Connect, Publish tasks, then Close.
 type Client struct {
-	brokerURL  string
-	backendURL string
-	publisher  broker.Publisher
-	backend    backend.Backend
-	proto      celery.Protocol
-	logger     *slog.Logger
+	brokerURL         string
+	backendURL        string
+	declareQueues     bool
+	publisherConfirms bool
+	maxMessageSize    int
+	queueType         QueueType
+	queueTypes        map[string]QueueType
+	publisher         broker.Publisher
+	backend           backend.Backend
+	proto             celery.Protocol
+	logger            *slog.Logger
 }
 
 // ClientOption configures a Client.
@@ -63,13 +70,101 @@ func WithClientBackendURL(backendURL string) ClientOption {
 	}
 }
 
+// WithClientDeclareQueues controls whether Publish declares the destination
+// queue (durable, not auto-delete) before the first publish to it, as Python
+// Celery's producer does. It is on by default. Turn it off when the queue is
+// declared elsewhere with arguments a declare would conflict with
+// (e.g. x-max-priority).
+func WithClientDeclareQueues(declare bool) ClientOption {
+	return func(c *Client) {
+		c.declareQueues = declare
+	}
+}
+
+// WithClientPublisherConfirms turns on RabbitMQ publisher confirms: Publish
+// returns only once RabbitMQ has taken responsibility for the task, and
+// ErrNotConfirmed when it has not. It costs a round trip per publish, which
+// concurrent publishes overlap. It is off by default.
+//
+// A confirm does not mean a queue received the task: RabbitMQ also confirms
+// a message no queue was bound to receive. Leave WithClientDeclareQueues on
+// so that the destination queue exists.
+func WithClientPublisherConfirms(confirms bool) ClientOption {
+	return func(c *Client) {
+		c.publisherConfirms = confirms
+	}
+}
+
+// DefaultMaxMessageSize is the default for WithClientMaxMessageSize: 16 MiB,
+// RabbitMQ's default max_message_size since RabbitMQ 4.0.
+const DefaultMaxMessageSize = 16 << 20
+
+// WithClientMaxMessageSize sets the largest message body, in bytes, that
+// Publish sends; a larger one fails with ErrMessageTooLarge without being
+// sent. RabbitMQ rejects a message over its max_message_size by closing the
+// channel, and without publisher confirms that drops the message silently,
+// along with other publishes sent on the shared channel before the client
+// notices. Match the server's max_message_size: the default,
+// DefaultMaxMessageSize, is RabbitMQ 4's default, and 3.x defaults to
+// 128 MiB. Zero or less turns the check off.
+func WithClientMaxMessageSize(bytes int) ClientOption {
+	return func(c *Client) {
+		c.maxMessageSize = bytes
+	}
+}
+
+// QueueType is a RabbitMQ queue type, used when the client declares a queue.
+type QueueType string
+
+const (
+	// QueueTypeClassic declares the queue without an x-queue-type argument,
+	// as Celery does for classic queues. That matches a queue declared with
+	// no arguments, and gets the vhost's default type for a new queue
+	// (classic unless the vhost says otherwise). It is the default.
+	QueueTypeClassic QueueType = broker.QueueTypeClassic
+	// QueueTypeQuorum declares a replicated quorum queue
+	// (x-queue-type: quorum). The Python equivalents are Celery's
+	// task_default_queue_type = "quorum" for the default queue and
+	// task_create_missing_queue_type = "quorum" for queues created on demand.
+	QueueTypeQuorum QueueType = broker.QueueTypeQuorum
+	// QueueTypeStream declares a stream (x-queue-type: stream). Python
+	// Celery workers cannot consume streams; use it only for consumers that
+	// can.
+	QueueTypeStream QueueType = broker.QueueTypeStream
+)
+
+// WithClientQueueType sets the type of the queues the client declares
+// (see WithClientDeclareQueues). The default is QueueTypeClassic. It must
+// match the type of a queue that already exists, or RabbitMQ refuses the
+// declare and Publish returns an error. Connect rejects an unknown type.
+func WithClientQueueType(t QueueType) ClientOption {
+	return func(c *Client) {
+		c.queueType = t
+	}
+}
+
+// WithClientQueueTypeFor sets the type for one queue, overriding
+// WithClientQueueType for it; for example while queues move from classic to
+// quorum one at a time. Give it once per queue; if a queue is given more than
+// once, the last type wins.
+func WithClientQueueTypeFor(queue string, t QueueType) ClientOption {
+	return func(c *Client) {
+		if c.queueTypes == nil {
+			c.queueTypes = make(map[string]QueueType)
+		}
+		c.queueTypes[queue] = t
+	}
+}
+
 // NewClient creates a Client that will publish to brokerURL.
 // The URL scheme determines the broker implementation (e.g. amqp://).
 // Call Connect before Publish and Close when done.
 func NewClient(brokerURL string, opts ...ClientOption) *Client {
 	c := &Client{
-		brokerURL: brokerURL,
-		logger:    slog.Default(),
+		brokerURL:      brokerURL,
+		declareQueues:  true,
+		maxMessageSize: DefaultMaxMessageSize,
+		logger:         slog.Default(),
 	}
 	for _, opt := range opts {
 		opt(c)
@@ -81,11 +176,14 @@ func NewClient(brokerURL string, opts ...ClientOption) *Client {
 // Connect establishes the broker and (if configured) backend connections.
 // Must be called before Publish.
 func (c *Client) Connect() error {
-	pub, err := newPublisherForURL(c.brokerURL, c.logger)
+	cfg, err := c.brokerConfig()
 	if err != nil {
 		return err
 	}
-	c.publisher = pub
+	pub, err := newPublisherForURL(cfg, c.logger)
+	if err != nil {
+		return err
+	}
 
 	if c.backendURL != "" {
 		b, err := newBackendForURL(
@@ -101,7 +199,9 @@ func (c *Client) Connect() error {
 	} else {
 		c.backend = noopBackend{}
 	}
-
+	// Set only once both are connected: Publish takes a nil publisher for
+	// not connected, and must not run with a publisher but no backend.
+	c.publisher = pub
 	return nil
 }
 
@@ -123,10 +223,21 @@ func (c *Client) Close(ctx context.Context) {
 	}
 }
 
-// Publish enqueues taskName and returns a Task that can be used to fetch the result.
+// Publish enqueues taskName and returns a Task that can be used to fetch the
+// result. It returns by ctx's deadline even when the network is stuck, and
+// fails fast where it can: ErrNotConnected before Connect or while
+// reconnecting, ErrBlocked while RabbitMQ blocks the connection (memory or
+// disk alarm), ErrClosed after Close, ErrMessageTooLarge for a message over
+// WithClientMaxMessageSize, and a *QueueDeclareError when declaring the queue
+// fails. A ctx error means the task may or may not have been
+// published; with WithClientPublisherConfirms, ErrNotConfirmed means the same.
+// Pass a ctx with a deadline if Publish must return promptly.
 func (c *Client) Publish(
 	ctx context.Context, taskName string, opts PublishOptions,
 ) (*Task, error) {
+	if c.publisher == nil {
+		return nil, ErrNotConnected
+	}
 	taskID := opts.TaskID
 	if taskID == "" {
 		taskID = uuid.NewString()
@@ -160,7 +271,10 @@ func (c *Client) Publish(
 		return nil, fmt.Errorf("serialize task: %w", err)
 	}
 
-	if err := c.publisher.PublishMessage(raw); err != nil {
+	if err := c.publisher.PublishMessage(ctx, raw); err != nil {
+		if declErr, ok := errors.AsType[*broker.QueueDeclareError](err); ok {
+			err = &QueueDeclareError{Queue: declErr.Queue, Err: declErr.Err}
+		}
 		return nil, fmt.Errorf("publish task: %w", err)
 	}
 
@@ -170,18 +284,43 @@ func (c *Client) Publish(
 	return &Task{ID: taskID, backend: c.backend}, nil
 }
 
-// newPublisherForURL creates a publish-only broker connection for the given URL.
-func newPublisherForURL(brokerURL string, logger *slog.Logger) (broker.Publisher, error) {
-	u, err := neturl.Parse(brokerURL)
+// brokerConfig builds the publisher's broker config from the client options,
+// rejecting unknown queue types.
+func (c *Client) brokerConfig() (broker.BrokerConfig, error) {
+	cfg := broker.BrokerConfig{
+		URL:               c.brokerURL,
+		DeclareQueues:     c.declareQueues,
+		QueueType:         string(c.queueType),
+		PublisherConfirms: c.publisherConfirms,
+		MaxMessageSize:    c.maxMessageSize,
+	}
+	if err := broker.ValidateQueueType(cfg.QueueType); err != nil {
+		return cfg, err
+	}
+	if len(c.queueTypes) > 0 {
+		cfg.QueueTypes = make(map[string]string, len(c.queueTypes))
+		for q, t := range c.queueTypes {
+			if err := broker.ValidateQueueType(string(t)); err != nil {
+				return cfg, fmt.Errorf("queue %q: %w", q, err)
+			}
+			cfg.QueueTypes[q] = string(t)
+		}
+	}
+	return cfg, nil
+}
+
+// newPublisherForURL creates a publish-only broker connection for cfg.URL.
+func newPublisherForURL(cfg broker.BrokerConfig, logger *slog.Logger) (broker.Publisher, error) {
+	u, err := neturl.Parse(cfg.URL)
 	if err != nil {
-		return nil, fmt.Errorf("invalid broker URL: %w", err)
+		return nil, fmt.Errorf("invalid broker URL: %w", redact.Err(err))
 	}
 	switch u.Scheme {
 	case "amqp", "amqps":
 		b := broker.NewRabbitMQBroker(
 			context.Background(),
 			logger,
-			broker.BrokerConfig{URL: brokerURL},
+			cfg,
 		)
 		if err := b.Connect(); err != nil {
 			return nil, fmt.Errorf("connect to broker: %w", err)

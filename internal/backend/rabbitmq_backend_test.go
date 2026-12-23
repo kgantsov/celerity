@@ -1,8 +1,12 @@
 package backend
 
 import (
+	"context"
+	"log/slog"
 	"testing"
+	"time"
 
+	"github.com/kgantsov/celerity/internal/broker"
 	"github.com/kgantsov/celerity/internal/task"
 	"github.com/stretchr/testify/assert"
 )
@@ -20,4 +24,22 @@ func TestRabbitMQBackend_ResultKey(t *testing.T) {
 	assert.Equal(t, "", b.ResultKey(&task.Task{
 		ID: "task-1", CorrelationId: "task-1", ReplyTo: "",
 	}))
+}
+
+func TestRabbitMQBackend_PrepareResult_notConnected(t *testing.T) {
+	b := NewRabbitMQBackend(context.Background(), "amqp://127.0.0.1:1/", slog.Default())
+	t.Cleanup(func() { b.Close(context.Background()) })
+
+	err := b.PrepareResult(context.Background(), "reply-q", time.Minute)
+
+	assert.ErrorIs(t, err, broker.ErrNotConnected)
+}
+
+func TestRabbitMQBackend_PrepareResult_afterClose(t *testing.T) {
+	b := NewRabbitMQBackend(context.Background(), "amqp://127.0.0.1:1/", slog.Default())
+	b.Close(context.Background())
+
+	err := b.PrepareResult(context.Background(), "reply-q", time.Minute)
+
+	assert.ErrorIs(t, err, broker.ErrClosed)
 }

@@ -4,6 +4,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"math"
+	"os"
+	"strings"
+	"sync"
 
 	"github.com/kgantsov/celerity/internal/broker"
 	"github.com/kgantsov/celerity/internal/task"
@@ -75,10 +79,12 @@ func (p *CeleryPtotocolV2) ToTask(msg *broker.RawMessage) (*task.Task, error) {
 	if taskName, ok := msg.Headers["task"].(string); ok {
 		task.Task = taskName
 	}
+	task.Headers = msg.Headers
 
-	// read retry count and max retries from headers if present
-	if retryCount, ok := msg.Headers["retries"].(int8); ok {
-		task.RetryCount = int8(retryCount)
+	// The retry count arrives as whatever integer type the producer chose:
+	// int32 or int64 from Python Celery, int8 from older celerity versions.
+	if retryCount, ok := toInt8(msg.Headers["retries"]); ok {
+		task.RetryCount = retryCount
 	}
 
 	var payload CeleryV2Payload
@@ -102,19 +108,127 @@ func (p *CeleryPtotocolV2) ToRawMessage(tk *task.Task) (*broker.RawMessage, erro
 		return nil, fmt.Errorf("failed to encode v2 payload: %w", err)
 	}
 
+	// The same header set Python Celery's AMQP.as_task_v2 sends, so Python
+	// workers (and tools such as Flower) see a regular Celery message.
 	headers := map[string]any{
-		"id":      tk.ID,
-		"task":    tk.Task,
-		"retries": tk.RetryCount,
+		"lang":          "py",
+		"task":          tk.Task,
+		"id":            tk.ID,
+		"shadow":        nil,
+		"eta":           nil,
+		"expires":       nil,
+		"group":         nil,
+		"group_index":   nil,
+		"retries":       int(tk.RetryCount),
+		"timelimit":     []any{nil, nil},
+		"root_id":       tk.ID,
+		"parent_id":     nil,
+		"argsrepr":      argsRepr(payload.Args, "[]"),
+		"kwargsrepr":    argsRepr(payload.Kwargs, "{}"),
+		"origin":        origin(),
+		"ignore_result": false,
+	}
+	// A retried task keeps the headers it arrived with, as Celery's
+	// Task.retry does: its lineage (root_id, parent_id), group, time limits,
+	// expiry and any custom headers. Only what describes this publish is
+	// written afresh, and what RabbitMQ itself added on delivery is dropped.
+	for k, v := range tk.Headers {
+		if _, fresh := freshHeaders[k]; !fresh && !brokerSet(k) {
+			headers[k] = v
+		}
+	}
+	if rootID, _ := headers["root_id"].(string); rootID == "" {
+		headers["root_id"] = tk.ID
 	}
 
 	return &broker.RawMessage{
-		Queue:         tk.QueueName,
-		Body:          body,
-		Headers:       headers,
-		ReplyTo:       tk.ReplyTo,
-		CorrelationID: tk.CorrelationId,
+		Queue:           tk.QueueName,
+		Body:            body,
+		Headers:         headers,
+		ContentType:     "application/json",
+		ContentEncoding: "utf-8",
+		ReplyTo:         tk.ReplyTo,
+		CorrelationID:   tk.CorrelationId,
 	}, nil
+}
+
+// freshHeaders are written anew on every publish, even when retrying a task
+// that arrived with them. eta is among them because a retry is republished
+// for immediate delivery.
+var freshHeaders = map[string]struct{}{
+	"lang": {}, "task": {}, "id": {}, "retries": {}, "eta": {},
+	"argsrepr": {}, "kwargsrepr": {}, "origin": {},
+}
+
+// brokerSet reports whether RabbitMQ sets header k on the messages it
+// delivers: dead-lettering history and the quorum queue delivery count. They
+// describe the delivery that arrived, not the republished message.
+func brokerSet(k string) bool {
+	return k == "x-death" || k == "x-delivery-count" ||
+		strings.HasPrefix(k, "x-first-death-") || strings.HasPrefix(k, "x-last-death-")
+}
+
+// reprMaxSize matches Celery's default argsrepr_maxsize/kwargsrepr_maxsize.
+const reprMaxSize = 1024
+
+// argsRepr renders v for the argsrepr/kwargsrepr headers. They are only
+// informational (logs, Flower), so JSON stands in for Python's saferepr. A
+// nil slice or map renders as empty.
+func argsRepr[T []any | map[string]any](v T, empty string) string {
+	if len(v) == 0 {
+		return empty
+	}
+	b, err := json.Marshal(v)
+	if err != nil {
+		return empty
+	}
+	if len(b) <= reprMaxSize { // at most reprMaxSize runes, too
+		return string(b)
+	}
+	// A rune is at most 4 bytes, so this prefix holds the first reprMaxSize
+	// runes; converting only it keeps large args from being copied whole.
+	r := []rune(string(b[:min(len(b), 4*reprMaxSize)]))
+	if len(r) > reprMaxSize {
+		return string(r[:reprMaxSize-3]) + "..."
+	}
+	return string(r)
+}
+
+// origin identifies the producer as "gen<pid>@<hostname>", as Celery's
+// anon_nodename does.
+var origin = sync.OnceValue(func() string {
+	host, err := os.Hostname()
+	if err != nil {
+		host = "unknown"
+	}
+	return fmt.Sprintf("gen%d@%s", os.Getpid(), host)
+})
+
+// toInt8 converts an integer header value of any width to int8, clamping
+// values outside the int8 range.
+func toInt8(v any) (int8, bool) {
+	var n int64
+	switch x := v.(type) {
+	case int8:
+		return x, true
+	case int16:
+		n = int64(x)
+	case int32:
+		n = int64(x)
+	case int64:
+		n = x
+	case int:
+		n = int64(x)
+	case uint8:
+		n = int64(x)
+	case uint16:
+		n = int64(x)
+	case uint32:
+		n = int64(x)
+	default:
+		return 0, false
+	}
+	return int8(max(math.MinInt8, min(math.MaxInt8, n))), true
 }
 
 func (p *CeleryPtotocolV2) BuildReplyMessage(

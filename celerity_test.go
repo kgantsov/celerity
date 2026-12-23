@@ -27,10 +27,11 @@ func TestNewCelerity_defaults(t *testing.T) {
 
 func TestNewCelerity_options(t *testing.T) {
 	tests := []struct {
-		name              string
-		opts              []Option
-		wantWorkers       int
-		wantPrefetchCount int
+		name                  string
+		opts                  []Option
+		wantWorkers           int
+		wantPrefetchCount     int
+		wantPublisherConfirms bool
 	}{
 		{
 			name:              "default values",
@@ -56,6 +57,13 @@ func TestNewCelerity_options(t *testing.T) {
 			wantWorkers:       3,
 			wantPrefetchCount: 1,
 		},
+		{
+			name:                  "publisher confirms",
+			opts:                  []Option{WithPublisherConfirms(true)},
+			wantWorkers:           5,
+			wantPrefetchCount:     5,
+			wantPublisherConfirms: true,
+		},
 	}
 
 	for _, tt := range tests {
@@ -63,6 +71,7 @@ func TestNewCelerity_options(t *testing.T) {
 			c := NewCelerity("amqp://localhost", []string{"q"}, tt.opts...)
 			assert.Equal(t, tt.wantWorkers, c.config.Worker.Count)
 			assert.Equal(t, tt.wantPrefetchCount, c.config.Broker.PrefetchCount)
+			assert.Equal(t, tt.wantPublisherConfirms, c.config.Broker.PublisherConfirms)
 		})
 	}
 }

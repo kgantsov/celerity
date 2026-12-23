@@ -22,4 +22,9 @@ type Task struct {
 	Kwargs        map[string]any
 	Delivery      Deliverable
 	RetryCount    int8
+	// Headers are the headers of the message the task arrived in, kept so
+	// that a retry republishes them (root_id, parent_id, group, timelimit,
+	// expires, custom headers, ...) as Celery's Task.retry does. Nil for a
+	// task published here.
+	Headers map[string]any
 }

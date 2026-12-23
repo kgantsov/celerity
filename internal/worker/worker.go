@@ -100,37 +100,12 @@ func (w *Worker) Start(ctx context.Context) {
 
 				if err != nil {
 					logger.Error("task execution failed", "err", err)
-					if retryable, ok := errors.AsType[task.Retryable](err); ok {
-						if tk.RetryCount < retryable.GetMaxRetries() {
-							logger.Info("retrying task", "attempt", tk.RetryCount+1)
-							tk.RetryCount++
-
-							msg, err := w.proto.ToRawMessage(tk)
-							if err != nil {
-								logger.Error("failed to serialize task for retry", "err", err)
-								w.replyToResultQueue(cleanupCtx, logger, tk, "FAILURE", result)
-								continue
-							}
-
-							if pubErr := w.broker.PublishMessage(msg); pubErr != nil {
-								logger.Error("failed to republish task", "err", pubErr)
-							}
-						} else {
-							logger.Warn("max retries reached")
-							w.replyToResultQueue(cleanupCtx, logger, tk, "FAILURE", result)
-						}
-					}
-					if w.config.AcksLate {
-						tk.Delivery.Ack(false)
-					}
+					w.handleFailure(cleanupCtx, logger, tk, err, result)
 				} else {
 					logger.Debug("task succeeded", "result", result)
 
 					w.replyToResultQueue(cleanupCtx, logger, tk, "SUCCESS", result)
-
-					if w.config.AcksLate {
-						tk.Delivery.Ack(false)
-					}
+					w.ack(tk)
 				}
 
 				job.GetWaitGroup().Done()
@@ -142,6 +117,101 @@ func (w *Worker) Start(ctx context.Context) {
 			}
 		}
 	}()
+}
+
+// handleFailure settles a task whose execution failed: it retries the task
+// when its error asks for that and retries remain, writes a FAILURE result
+// once they run out, and acks the delivery with AcksLate.
+func (w *Worker) handleFailure(
+	ctx context.Context, logger *slog.Logger, tk *task.Task, err error, result any,
+) {
+	retryable, ok := errors.AsType[task.Retryable](err)
+	if ok && tk.RetryCount < retryable.GetMaxRetries() {
+		w.retry(ctx, logger, tk, result)
+		return
+	}
+	if ok {
+		logger.Warn("max retries reached")
+		w.replyToResultQueue(ctx, logger, tk, "FAILURE", result)
+	}
+	w.ack(tk)
+}
+
+// republishTimeout bounds one republish attempt, including the wait for
+// RabbitMQ's confirm when publisher confirms are on.
+const republishTimeout = 30 * time.Second
+
+// The wait between republish attempts starts at republishBackoff and doubles
+// up to republishMaxBackoff. Variables so that tests can shorten them.
+var (
+	republishBackoff    = time.Second
+	republishMaxBackoff = 30 * time.Second
+)
+
+// retry republishes tk for its next attempt, then acks the delivery with
+// AcksLate. A failed republish must not lose the task, so it is tried again,
+// with backoff, until it succeeds or the worker stops, keeping the delivery
+// unacked meanwhile. Requeueing the delivery instead would run the task again
+// at once, in a tight loop for as long as RabbitMQ stays blocked or
+// unreachable, and a quorum queue drops a message after its delivery limit
+// (20 by default since RabbitMQ 4.0). If the worker stops first, the delivery
+// is requeued with AcksLate; without AcksLate it was acked before execution,
+// so a FAILURE result is written. A republish that timed out may still have
+// gone out, so the task may run twice.
+func (w *Worker) retry(ctx context.Context, logger *slog.Logger, tk *task.Task, result any) {
+	logger.Info("retrying task", "attempt", tk.RetryCount+1)
+	tk.RetryCount++
+
+	msg, err := w.proto.ToRawMessage(tk)
+	if err != nil {
+		logger.Error("failed to serialize task for retry", "err", err)
+		w.replyToResultQueue(ctx, logger, tk, "FAILURE", result)
+		w.ack(tk)
+		return
+	}
+
+	if w.republish(ctx, logger, msg) {
+		w.ack(tk)
+		return
+	}
+	if w.config.AcksLate {
+		logger.Warn("worker stopping before the retry was republished, requeueing the task")
+		if err := tk.Delivery.Nack(false); err != nil {
+			logger.Error("failed to requeue task", "err", err)
+		}
+		return
+	}
+	logger.Error("worker stopping before the retry was republished")
+	w.replyToResultQueue(ctx, logger, tk, "FAILURE", result)
+}
+
+// republish publishes msg, trying again with backoff until it succeeds or
+// the worker stops. It reports whether it succeeded.
+func (w *Worker) republish(ctx context.Context, logger *slog.Logger, msg *broker.RawMessage) bool {
+	backoff := republishBackoff
+	for {
+		pubCtx, cancel := context.WithTimeout(ctx, republishTimeout)
+		err := w.broker.PublishMessage(pubCtx, msg)
+		cancel()
+		if err == nil {
+			return true
+		}
+		logger.Error("failed to republish task for retry, trying again", "err", err, "in", backoff)
+		select {
+		case <-w.ctx.Done():
+			return false
+		case <-time.After(backoff):
+		}
+		backoff = min(2*backoff, republishMaxBackoff)
+	}
+}
+
+// ack acks tk's delivery when acks are late; otherwise it was acked before
+// execution.
+func (w *Worker) ack(tk *task.Task) {
+	if w.config.AcksLate {
+		tk.Delivery.Ack(false)
+	}
 }
 
 func (w *Worker) replyToResultQueue(

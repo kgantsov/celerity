@@ -47,8 +47,8 @@ func (m *MockBroker) GetMessage(ctx context.Context) (*broker.RawMessage, error)
 	return msg, args.Error(1)
 }
 
-func (m *MockBroker) PublishMessage(msg *broker.RawMessage) error {
-	args := m.Called(msg)
+func (m *MockBroker) PublishMessage(ctx context.Context, msg *broker.RawMessage) error {
+	args := m.Called(ctx, msg)
 	return args.Error(0)
 }
 

@@ -10,6 +10,8 @@ import (
 
 	amqp "github.com/rabbitmq/amqp091-go"
 
+	"github.com/kgantsov/celerity/internal/broker"
+	"github.com/kgantsov/celerity/internal/redact"
 	"github.com/kgantsov/celerity/internal/task"
 )
 
@@ -44,12 +46,12 @@ func NewRabbitMQBackend(
 func (b *RabbitMQBackend) Connect() error {
 	conn, err := amqp.Dial(b.url)
 	if err != nil {
-		return fmt.Errorf("connect to RabbitMQ: %w", err)
+		return fmt.Errorf("connect to RabbitMQ: %w", redact.Err(err))
 	}
 	b.connMu.Lock()
 	b.conn = conn
 	b.connMu.Unlock()
-	b.logger.Info("connected to RabbitMQ", "url", b.url)
+	b.logger.Info("connected to RabbitMQ", "url", redact.URL(b.url))
 
 	b.wg.Add(1)
 	go func() {
@@ -102,7 +104,7 @@ func (b *RabbitMQBackend) manageConnection(conn *amqp.Connection) {
 
 			newConn, dialErr := amqp.Dial(b.url)
 			if dialErr != nil {
-				b.logger.Error("reconnect failed, retrying in 5s", "err", dialErr)
+				b.logger.Error("reconnect failed, retrying in 5s", "err", redact.Err(dialErr))
 				continue
 			}
 			b.connMu.Lock()
@@ -115,30 +117,67 @@ func (b *RabbitMQBackend) manageConnection(conn *amqp.Connection) {
 	}
 }
 
+// errNoConn is the error for a call made without a working connection:
+// ErrClosed after Close, ErrNotConnected otherwise (while reconnecting, or
+// when the connection fails under the call).
+func (b *RabbitMQBackend) errNoConn() error {
+	if b.ctx.Err() != nil {
+		return broker.ErrClosed
+	}
+	return broker.ErrNotConnected
+}
+
 func (b *RabbitMQBackend) withChannel(fn func(*amqp.Channel) error) error {
 	b.connMu.RLock()
 	conn := b.conn
 	b.connMu.RUnlock()
 	if conn == nil {
-		return fmt.Errorf("not connected")
+		return b.errNoConn()
 	}
 	ch, err := conn.Channel()
 	if err != nil {
-		return fmt.Errorf("open channel: %w", err)
+		return fmt.Errorf("open channel: %w: %w", b.errNoConn(), err)
 	}
 	defer ch.Close()
 	return fn(ch)
 }
 
+// PrepareResult declares the result queue for taskID. Like
+// RabbitMQBroker.PublishMessage, it returns by ctx's deadline even when the
+// network is stuck: amqp091 cannot cancel the channel open or the declare, so
+// they run in their own goroutine, which ends once they fail or complete. A
+// declare still under way when ctx ends may complete; the queue expires
+// after ttl unused.
 func (b *RabbitMQBackend) PrepareResult(
 	ctx context.Context, taskID string, ttl time.Duration,
 ) error {
-	return b.withChannel(func(ch *amqp.Channel) error {
-		_, err := ch.QueueDeclare(taskID, false, true, false, false, amqp.Table{
-			"x-expires": int32(ttl.Milliseconds()),
+	if b.ctx.Err() != nil {
+		return broker.ErrClosed
+	}
+	done := make(chan error, 1) // buffered, so the goroutine never blocks on it
+	go func() {
+		done <- b.withChannel(func(ch *amqp.Channel) error {
+			_, err := ch.QueueDeclare(taskID, false, true, false, false, amqp.Table{
+				"x-expires": int32(ttl.Milliseconds()),
+			})
+			if err != nil && !broker.IsRefusal(err) {
+				// The connection failed under the declare.
+				return fmt.Errorf("declare result queue: %w: %w", b.errNoConn(), err)
+			}
+			return err
 		})
+	}()
+	select {
+	case err := <-done:
 		return err
-	})
+	case <-ctx.Done():
+		select {
+		case err := <-done: // it finished as ctx ended: report what happened
+			return err
+		default:
+			return ctx.Err()
+		}
+	}
 }
 
 func (b *RabbitMQBackend) SetResult(
@@ -161,12 +200,12 @@ func (b *RabbitMQBackend) GetResult(ctx context.Context, taskID string) ([]byte,
 	conn := b.conn
 	b.connMu.RUnlock()
 	if conn == nil {
-		return nil, fmt.Errorf("not connected")
+		return nil, b.errNoConn()
 	}
 
 	ch, err := conn.Channel()
 	if err != nil {
-		return nil, fmt.Errorf("open channel: %w", err)
+		return nil, fmt.Errorf("open channel: %w: %w", b.errNoConn(), err)
 	}
 	defer ch.Close()
 

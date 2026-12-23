@@ -2,13 +2,20 @@ package broker
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	amqp "github.com/rabbitmq/amqp091-go"
+
+	"github.com/kgantsov/celerity/internal/redact"
 )
+
+// reconnectDelay is how long manageConnection waits between dial attempts.
+const reconnectDelay = 5 * time.Second
 
 // RabbitMQBroker manages the connection and workers for RabbitMQ.
 type RabbitMQBroker struct {
@@ -27,6 +34,23 @@ type RabbitMQBroker struct {
 	closeOnce sync.Once
 	connMu    sync.RWMutex
 	conn      *amqp.Connection
+
+	// pubLock is a one-slot lock that serialises publishes and guards the
+	// publish channel fields below. A channel rather than a mutex, so that a
+	// publish waiting for its turn gives up when its ctx ends or the broker
+	// closes. Close never takes it, so a stuck publish cannot stall Close.
+	pubLock        chan struct{}
+	pubCh          *amqp.Channel
+	pubConn        *amqp.Connection    // the connection pubCh was opened on
+	declared       map[string]struct{} // queues declared on pubCh, like kombu's maybe_declare cache
+	channelsOpened int                 // publish channels opened; tests check reuse with it
+
+	// blockedConn is the connection RabbitMQ is blocking during a memory or
+	// disk alarm, nil when none is, so that publishes fail fast with
+	// ErrBlocked instead of hanging on a socket RabbitMQ has stopped reading.
+	// Holding the connection, not a flag, means a block ends with its
+	// connection and one connection's watcher cannot clear another's block.
+	blockedConn atomic.Pointer[amqp.Connection]
 }
 
 // NewRabbitMQBroker initializes a new broker instance. parentCtx signals when
@@ -48,21 +72,30 @@ func NewRabbitMQBroker(
 		ctx:       ctx,
 		cancel:    cancel,
 		logger:    logger,
+		pubLock:   make(chan struct{}, 1),
 	}
 }
 
-// Connect establishes a single AMQP connection without starting any consumer
-// goroutines. Use this when only publishing is needed (e.g. Client). Call
-// Start() instead when you also need to consume.
+// Connect dials RabbitMQ synchronously, so an unreachable broker or a bad URL
+// is reported to the caller, and then keeps the connection alive in the
+// background, reconnecting after a drop. It starts no consumers. Use it when
+// only publishing is needed (e.g. Client); use Start() to consume. Call only
+// one of Connect and Start.
 func (b *RabbitMQBroker) Connect() error {
 	conn, err := amqp.Dial(b.config.URL)
 	if err != nil {
-		return fmt.Errorf("connect to RabbitMQ: %w", err)
+		return fmt.Errorf("connect to RabbitMQ: %w", redact.Err(err))
 	}
-	b.connMu.Lock()
-	b.conn = conn
-	b.connMu.Unlock()
-	b.logger.Info("connected to RabbitMQ", "url", b.config.URL)
+	b.logger.Info("connected to RabbitMQ", "url", redact.URL(b.config.URL))
+	// Adopt it before returning, so Publish works as soon as Connect returns
+	// rather than only once manageConnection has started.
+	b.adopt(conn)
+
+	b.wg.Add(1)
+	go func() {
+		defer b.wg.Done()
+		b.manageConnection(conn)
+	}()
 	return nil
 }
 
@@ -71,7 +104,7 @@ func (b *RabbitMQBroker) Start() {
 	b.wg.Add(1)
 	go func() {
 		defer b.wg.Done()
-		b.manageConnection()
+		b.manageConnection(nil)
 	}()
 }
 
@@ -93,34 +126,235 @@ func (b *RabbitMQBroker) GetMessage(ctx context.Context) (*RawMessage, error) {
 	}
 }
 
-func (b *RabbitMQBroker) PublishMessage(msg *RawMessage) error {
+// PublishMessage publishes msg as a persistent message to the default
+// exchange with routing key msg.Queue, declaring the queue first when
+// DeclareQueues is set (once per channel). Publishes share one channel and go
+// out one at a time.
+//
+// It returns by ctx's deadline even when the network is stuck, and fails fast
+// where it can: ErrNotConnected while reconnecting, ErrBlocked while RabbitMQ
+// blocks the connection (memory or disk alarm), ErrClosed after Close,
+// ErrMessageTooLarge for a body over MaxMessageSize, and a *QueueDeclareError
+// when the declare fails. With PublisherConfirms it waits
+// for RabbitMQ's confirm and returns ErrNotConfirmed when RabbitMQ nacks the
+// message or the channel closes first. Failed publishes are not retried: the
+// caller decides.
+//
+// A ctx error means the message may or may not have been published: a write
+// already under way cannot be cancelled and may still complete. A publish
+// still waiting for its turn when ctx ends is never sent.
+func (b *RabbitMQBroker) PublishMessage(ctx context.Context, msg *RawMessage) error {
+	// Fail fast, without queuing behind other publishes.
+	if b.ctx.Err() != nil {
+		return ErrClosed
+	}
+	if b.isBlocked() {
+		return ErrBlocked
+	}
+	if limit := b.config.MaxMessageSize; limit > 0 && len(msg.Body) > limit {
+		return fmt.Errorf("publish to %q: %w: %d bytes, limit %d",
+			msg.Queue, ErrMessageTooLarge, len(msg.Body), limit)
+	}
+
+	// amqp091 cannot cancel a write or an RPC once it has started, so the
+	// network work runs in its own goroutine and this caller waits only as
+	// long as ctx allows, even when a publish ahead of it is stuck. The
+	// goroutine ends when send returns: at once if ctx ends or the broker
+	// closes while it waits for its turn, otherwise once its own network call
+	// fails or completes.
+	type result struct {
+		confirm *amqp.DeferredConfirmation
+		err     error
+	}
+	done := make(chan result, 1) // buffered, so the goroutine never blocks on it
+	go func() {
+		confirm, err := b.send(ctx, msg)
+		done <- result{confirm, err}
+	}()
+
+	var r result
+	select {
+	case r = <-done:
+	case <-ctx.Done():
+		select {
+		case r = <-done: // it finished as ctx ended: report what happened
+		default:
+			return ctx.Err()
+		}
+	}
+	if r.err != nil || r.confirm == nil {
+		return r.err
+	}
+	// Wait outside pubLock, so other publishes proceed meanwhile.
+	acked, err := r.confirm.WaitContext(ctx)
+	if err != nil {
+		return fmt.Errorf("wait for confirm of publish to %q: %w", msg.Queue, err)
+	}
+	if !acked {
+		return fmt.Errorf("publish to %q: %w", msg.Queue, ErrNotConfirmed)
+	}
+	return nil
+}
+
+// send publishes msg on the shared publish channel. With PublisherConfirms it
+// returns the confirmation to wait for.
+func (b *RabbitMQBroker) send(ctx context.Context, msg *RawMessage) (*amqp.DeferredConfirmation, error) {
+	select {
+	case b.pubLock <- struct{}{}:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-b.ctx.Done():
+		return nil, ErrClosed
+	}
+	defer func() { <-b.pubLock }()
+
+	// The caller may have given up while this publish waited for its turn
+	// (select picks at random when several cases are ready): then it must
+	// not be sent, or a retry by the caller would duplicate it.
+	// PublishWithContext refuses a done ctx too, but only after the declare.
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if b.ctx.Err() != nil {
+		return nil, ErrClosed
+	}
+	if b.isBlocked() {
+		return nil, ErrBlocked
+	}
 	b.connMu.RLock()
 	conn := b.conn
 	b.connMu.RUnlock()
-
-	if conn == nil {
-		return fmt.Errorf("no active connection")
+	if conn == nil || conn.IsClosed() {
+		return nil, ErrNotConnected
 	}
 
+	// Reuse the channel unless it has closed or belongs to a connection a
+	// reconnect replaced. A failed publish needs no cleanup: a refused
+	// declare closes the channel and a failed write closes the connection,
+	// so the next publish opens a new channel here.
+	if b.pubCh == nil || b.pubCh.IsClosed() || b.pubConn != conn {
+		if err := b.openPublishChannel(conn); err != nil {
+			return nil, b.connErr("open publish channel", err)
+		}
+	}
+
+	if _, done := b.declared[msg.Queue]; b.config.DeclareQueues && msg.Queue != "" && !done {
+		_, err := b.pubCh.QueueDeclare(
+			msg.Queue,
+			true,  // durable
+			false, // autoDelete
+			false, // exclusive
+			false, // noWait
+			b.config.queueArgs(msg.Queue),
+		)
+		if err != nil {
+			if !IsRefusal(err) {
+				// The connection failed under the declare: not a problem
+				// with the queue.
+				return nil, b.connErr(fmt.Sprintf("declare queue %q", msg.Queue), err)
+			}
+			return nil, &QueueDeclareError{Queue: msg.Queue, Err: err}
+		}
+		b.declared[msg.Queue] = struct{}{}
+	}
+
+	contentType := msg.ContentType
+	if contentType == "" {
+		contentType = "application/json"
+	}
+	publishing := amqp.Publishing{
+		ContentType:     contentType,
+		ContentEncoding: msg.ContentEncoding,
+		DeliveryMode:    amqp.Persistent, // Celery's default delivery_mode=2
+		Headers:         msg.Headers,
+		Body:            msg.Body,
+		ReplyTo:         msg.ReplyTo,
+		CorrelationId:   msg.CorrelationID,
+	}
+	// Default exchange, routing key == queue name.
+	var confirm *amqp.DeferredConfirmation
+	var err error
+	if b.config.PublisherConfirms {
+		confirm, err = b.pubCh.PublishWithDeferredConfirmWithContext(ctx, "", msg.Queue, false, false, publishing)
+	} else {
+		err = b.pubCh.PublishWithContext(ctx, "", msg.Queue, false, false, publishing)
+	}
+	if err != nil {
+		if ctx.Err() != nil && errors.Is(err, ctx.Err()) {
+			return nil, err
+		}
+		// basic.publish gets no reply, so a failure is the channel or the
+		// connection closing under it.
+		return nil, b.connErr(fmt.Sprintf("publish to %q", msg.Queue), err)
+	}
+	return confirm, nil
+}
+
+// connErr reports a network call that failed because the connection or
+// channel closed under it: as ErrClosed after Close, as ErrNotConnected
+// otherwise, keeping the library's error in the chain.
+func (b *RabbitMQBroker) connErr(op string, err error) error {
+	if b.ctx.Err() != nil {
+		return fmt.Errorf("%s: %w", op, ErrClosed)
+	}
+	return fmt.Errorf("%s: %w: %w", op, ErrNotConnected, err)
+}
+
+// openPublishChannel opens the shared publish channel on conn, in confirm
+// mode when PublisherConfirms is set, with an empty declare cache.
+func (b *RabbitMQBroker) openPublishChannel(conn *amqp.Connection) error {
 	ch, err := conn.Channel()
 	if err != nil {
-		return fmt.Errorf("failed to open channel: %w", err)
+		return err
 	}
-	defer ch.Close()
+	if b.config.PublisherConfirms {
+		if err := ch.Confirm(false); err != nil {
+			_ = ch.Close()
+			return fmt.Errorf("enable publisher confirms: %w", err)
+		}
+	}
+	b.pubCh, b.pubConn = ch, conn
+	b.declared = make(map[string]struct{})
+	b.channelsOpened++
+	return nil
+}
 
-	return ch.Publish(
-		"",        // default exchange
-		msg.Queue, // routing key == queue name
-		false,
-		false,
-		amqp.Publishing{
-			ContentType:   "application/json",
-			Headers:       msg.Headers,
-			Body:          msg.Body,
-			ReplyTo:       msg.ReplyTo,
-			CorrelationId: msg.CorrelationID,
-		},
-	)
+// adopt makes conn the current connection, after registering for its
+// connection.blocked notifications: registering first means no publish on
+// conn can draw a notification nobody receives.
+func (b *RabbitMQBroker) adopt(conn *amqp.Connection) {
+	// The library closes blockings when the connection closes, which ends
+	// watchBlocked.
+	blockings := conn.NotifyBlocked(make(chan amqp.Blocking, 1))
+	b.wg.Add(1)
+	go func() {
+		defer b.wg.Done()
+		b.watchBlocked(conn, blockings)
+	}()
+	b.connMu.Lock()
+	b.conn = conn
+	b.connMu.Unlock()
+}
+
+// isBlocked reports whether RabbitMQ is blocking the current connection.
+func (b *RabbitMQBroker) isBlocked() bool {
+	conn := b.blockedConn.Load()
+	return conn != nil && !conn.IsClosed()
+}
+
+// watchBlocked tracks RabbitMQ's connection.blocked/unblocked notifications
+// for conn until it closes, which closes blockings.
+func (b *RabbitMQBroker) watchBlocked(conn *amqp.Connection, blockings <-chan amqp.Blocking) {
+	for blocking := range blockings {
+		if blocking.Active {
+			b.logger.Warn("RabbitMQ blocked the connection; publishes fail with ErrBlocked", "reason", blocking.Reason)
+			b.blockedConn.Store(conn)
+		} else {
+			b.logger.Info("RabbitMQ unblocked the connection")
+			b.blockedConn.CompareAndSwap(conn, nil)
+		}
+	}
+	b.blockedConn.CompareAndSwap(conn, nil)
 }
 
 // Close gracefully shuts down the broker, stopping all workers and active connections.
@@ -152,8 +386,8 @@ func (b *RabbitMQBroker) Close(ctx context.Context) {
 			b.logger.Warn("timed out waiting for broker goroutines, forcing shutdown")
 		}
 
-		// If Start() was never called (publish-only mode via Connect()),
-		// manageConnection never ran so b.conn was never closed — do it here.
+		// If manageConnection is stuck (timeout above), it never got to close
+		// the connection — do it here.
 		b.connMu.Lock()
 		conn := b.conn
 		b.conn = nil
@@ -164,23 +398,37 @@ func (b *RabbitMQBroker) Close(ctx context.Context) {
 	})
 }
 
-func (b *RabbitMQBroker) manageConnection() {
+// dial connects to RabbitMQ, retrying every reconnectDelay until it succeeds.
+// It returns nil once Close() has been called.
+func (b *RabbitMQBroker) dial() *amqp.Connection {
 	for {
-		b.logger.Info("connecting to RabbitMQ", "url", b.config.URL)
+		b.logger.Info("connecting to RabbitMQ", "url", redact.URL(b.config.URL))
 		conn, err := amqp.Dial(b.config.URL)
-		if err != nil {
-			b.logger.Error("connection failed, retrying in 5s", "err", err)
-			select {
-			case <-b.ctx.Done():
-				return
-			case <-time.After(5 * time.Second):
-				continue
-			}
+		if err == nil {
+			b.logger.Info("connected to RabbitMQ")
+			return conn
 		}
-		b.logger.Info("connected to RabbitMQ")
-		b.connMu.Lock()
-		b.conn = conn
-		b.connMu.Unlock()
+		b.logger.Error("connection failed, retrying", "in", reconnectDelay, "err", redact.Err(err))
+		select {
+		case <-b.ctx.Done():
+			return nil
+		case <-time.After(reconnectDelay):
+		}
+	}
+}
+
+// manageConnection keeps a connection open until Close(), redialing after a
+// drop and (re)starting one consumer per configured queue on each connection.
+// It starts from conn when one is given (Connect, which has adopted it) and
+// dials first otherwise (Start).
+func (b *RabbitMQBroker) manageConnection(conn *amqp.Connection) {
+	for {
+		if conn == nil {
+			if conn = b.dial(); conn == nil {
+				return
+			}
+			b.adopt(conn)
+		}
 
 		connCtx, cancelConn := context.WithCancel(b.ctx)
 		var workerWg sync.WaitGroup
@@ -204,8 +452,10 @@ func (b *RabbitMQBroker) manageConnection() {
 			// Caller signaled stop (e.g. Ctrl+C). Consumer goroutines will
 			// exit on their own via parentCtx; wait for them, then hold the
 			// connection open until Close() is called so in-flight tasks can
-			// still ack their deliveries.
+			// still ack their deliveries. cancelConn only after they have
+			// exited: canceling earlier would make them close their channels.
 			workerWg.Wait()
+			cancelConn()
 			<-b.ctx.Done()
 			b.connMu.Lock()
 			b.conn = nil
@@ -219,6 +469,7 @@ func (b *RabbitMQBroker) manageConnection() {
 			b.connMu.Lock()
 			b.conn = nil
 			b.connMu.Unlock()
+			conn = nil
 		}
 	}
 }

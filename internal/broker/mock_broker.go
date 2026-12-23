@@ -14,8 +14,8 @@ func (m *MockPublisher) Connect() error {
 	return m.Called().Error(0)
 }
 
-func (m *MockPublisher) PublishMessage(msg *RawMessage) error {
-	return m.Called(msg).Error(0)
+func (m *MockPublisher) PublishMessage(ctx context.Context, msg *RawMessage) error {
+	return m.Called(ctx, msg).Error(0)
 }
 
 func (m *MockPublisher) Close(ctx context.Context) {
@@ -36,8 +36,8 @@ func (m *MockBroker) GetMessage(ctx context.Context) (*RawMessage, error) {
 	return t, args.Error(1)
 }
 
-func (m *MockBroker) PublishMessage(t *RawMessage) error {
-	args := m.Called(t)
+func (m *MockBroker) PublishMessage(ctx context.Context, t *RawMessage) error {
+	args := m.Called(ctx, t)
 	return args.Error(0)
 }
 

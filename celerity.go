@@ -11,6 +11,7 @@ import (
 	"github.com/kgantsov/celerity/internal/broker"
 	"github.com/kgantsov/celerity/internal/ctxlog"
 	"github.com/kgantsov/celerity/internal/protocol/celery"
+	"github.com/kgantsov/celerity/internal/redact"
 	"github.com/kgantsov/celerity/internal/registry"
 	"github.com/kgantsov/celerity/internal/worker"
 )
@@ -75,6 +76,16 @@ func WithLogger(logger *slog.Logger) Option {
 func WithBackendURL(backendURL string) Option {
 	return func(s *Celerity) {
 		s.config.Backend.URL = backendURL
+	}
+}
+
+// WithPublisherConfirms turns on RabbitMQ publisher confirms for the tasks
+// the worker republishes to retry them: a republish counts as done only once
+// RabbitMQ confirms it, and an unconfirmed one is tried again like any
+// failed republish (see the README's Retries section). It is off by default.
+func WithPublisherConfirms(confirms bool) Option {
+	return func(s *Celerity) {
+		s.config.Broker.PublisherConfirms = confirms
 	}
 }
 
@@ -238,7 +249,7 @@ func newBrokerForURL(
 ) (broker.Broker, error) {
 	u, err := neturl.Parse(config.URL)
 	if err != nil {
-		return nil, fmt.Errorf("invalid broker URL: %w", err)
+		return nil, fmt.Errorf("invalid broker URL: %w", redact.Err(err))
 	}
 	switch u.Scheme {
 	case "amqp", "amqps":
@@ -257,7 +268,7 @@ func newBackendForURL(
 ) (backend.Backend, error) {
 	u, err := neturl.Parse(config.URL)
 	if err != nil {
-		return nil, fmt.Errorf("invalid backend URL: %w", err)
+		return nil, fmt.Errorf("invalid backend URL: %w", redact.Err(err))
 	}
 	switch u.Scheme {
 	case "amqp", "amqps":

@@ -9,6 +9,7 @@ import (
 
 	redis "github.com/redis/go-redis/v9"
 
+	"github.com/kgantsov/celerity/internal/redact"
 	"github.com/kgantsov/celerity/internal/task"
 )
 
@@ -30,7 +31,7 @@ func NewRedisBackend(
 func (b *RedisBackend) Connect() error {
 	opts, err := redis.ParseURL(b.url)
 	if err != nil {
-		return fmt.Errorf("parse redis url: %w", err)
+		return fmt.Errorf("parse redis url: %w", redact.Err(err))
 	}
 
 	rdb := redis.NewClient(opts)
