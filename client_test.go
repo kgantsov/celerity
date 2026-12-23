@@ -10,6 +10,7 @@ import (
 	amqp "github.com/rabbitmq/amqp091-go"
 
 	"github.com/kgantsov/celerity/internal/broker"
+	"github.com/kgantsov/celerity/internal/taskctx"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
@@ -328,4 +329,126 @@ func TestClient_brokerConfig_publisherConfirms(t *testing.T) {
 	cfg, err = NewClient("amqp://localhost", WithClientPublisherConfirms(true)).brokerConfig()
 	require.NoError(t, err)
 	assert.True(t, cfg.PublisherConfirms)
+}
+
+// publishCaptured publishes with client and returns the message it sent.
+func publishCaptured(t *testing.T, client *Client, ctx context.Context, opts PublishOptions) *broker.RawMessage {
+	t.Helper()
+	var sent *broker.RawMessage
+	pub := &broker.MockPublisher{}
+	pub.On("PublishMessage", mock.Anything, mock.Anything).
+		Run(func(args mock.Arguments) { sent = args.Get(1).(*broker.RawMessage) }).
+		Return(nil)
+	client.publisher = pub
+
+	_, err := client.Publish(ctx, "tasks.child", opts)
+	require.NoError(t, err)
+	require.NotNil(t, sent)
+	return sent
+}
+
+// runningTask is the ctx a handler gets for a task that arrived with a
+// request context, as iconik's Python services send one.
+func runningTask(rootID string) context.Context {
+	return taskctx.With(context.Background(), taskctx.Info{
+		ID:     "parent-task",
+		Name:   "tasks.parent",
+		RootID: rootID,
+		Headers: map[string]any{
+			"__metadata__": amqp.Table{"request_id": "req-1", "user_id": "u-1"},
+			"x-other":      "not propagated",
+		},
+	})
+}
+
+func TestClient_Publish_customHeaders(t *testing.T) {
+	metadata := amqp.Table{"request_id": "req-1"}
+
+	sent := publishCaptured(t, NewClient("amqp://localhost"), context.Background(), PublishOptions{
+		TaskID:  "task-1",
+		Headers: map[string]any{"__metadata__": metadata, "x-trace": "t-1"},
+	})
+
+	assert.Equal(t, metadata, sent.Headers["__metadata__"])
+	assert.Equal(t, "t-1", sent.Headers["x-trace"])
+	assert.Equal(t, "task-1", sent.Headers["root_id"], "published outside a task: its own root")
+	assert.Nil(t, sent.Headers["parent_id"])
+}
+
+func TestClient_Publish_refusesCeleryHeaders(t *testing.T) {
+	pub := &broker.MockPublisher{}
+	client := NewClient("amqp://localhost")
+	client.publisher = pub
+
+	_, err := client.Publish(context.Background(), "task", PublishOptions{
+		Headers: map[string]any{"retries": 5},
+	})
+
+	require.ErrorContains(t, err, `cannot set header "retries"`)
+	pub.AssertNotCalled(t, "PublishMessage", mock.Anything, mock.Anything)
+}
+
+func TestClient_Publish_fromATaskIsItsChild(t *testing.T) {
+	tests := []struct {
+		name     string
+		rootID   string
+		wantRoot string
+	}{
+		{"keeps the running task's root", "root-task", "root-task"},
+		{"the running task is the root when it has none", "", "parent-task"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			sent := publishCaptured(t, NewClient("amqp://localhost"), runningTask(tt.rootID), PublishOptions{})
+
+			assert.Equal(t, tt.wantRoot, sent.Headers["root_id"])
+			assert.Equal(t, "parent-task", sent.Headers["parent_id"])
+			assert.NotContains(t, sent.Headers, "__metadata__", "not propagated without the option")
+		})
+	}
+}
+
+func TestClient_Publish_propagatesHeaders(t *testing.T) {
+	client := NewClient("amqp://localhost", WithClientPropagateHeaders("__metadata__", "x-absent"))
+
+	sent := publishCaptured(t, client, runningTask("root-task"), PublishOptions{})
+
+	assert.Equal(t, amqp.Table{"request_id": "req-1", "user_id": "u-1"}, sent.Headers["__metadata__"],
+		"passed through as it arrived")
+	assert.NotContains(t, sent.Headers, "x-other", "not listed")
+	assert.NotContains(t, sent.Headers, "x-absent", "the running task did not have it")
+	assert.Equal(t, "parent-task", sent.Headers["parent_id"])
+}
+
+func TestClient_Publish_explicitHeaderOverridesPropagated(t *testing.T) {
+	client := NewClient("amqp://localhost", WithClientPropagateHeaders("__metadata__"))
+	override := amqp.Table{"request_id": "req-2"}
+
+	sent := publishCaptured(t, client, runningTask("root-task"), PublishOptions{
+		Headers: map[string]any{"__metadata__": override},
+	})
+
+	assert.Equal(t, override, sent.Headers["__metadata__"])
+}
+
+func TestClient_Publish_propagationOutsideATask(t *testing.T) {
+	client := NewClient("amqp://localhost", WithClientPropagateHeaders("__metadata__"))
+
+	sent := publishCaptured(t, client, context.Background(), PublishOptions{TaskID: "task-1"})
+
+	assert.NotContains(t, sent.Headers, "__metadata__")
+	assert.Equal(t, "task-1", sent.Headers["root_id"])
+}
+
+func TestClient_Connect_refusesPropagatingCeleryHeaders(t *testing.T) {
+	// The port is unused: the option is rejected before dialing.
+	err := NewClient("amqp://127.0.0.1:1/", WithClientPropagateHeaders("root_id")).Connect()
+
+	require.ErrorContains(t, err, `cannot propagate header "root_id"`)
+}
+
+func TestCurrentTask_outsideATask(t *testing.T) {
+	_, ok := CurrentTask(context.Background())
+
+	assert.False(t, ok)
 }

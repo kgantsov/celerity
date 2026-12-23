@@ -160,6 +160,22 @@ var freshHeaders = map[string]struct{}{
 	"argsrepr": {}, "kwargsrepr": {}, "origin": {},
 }
 
+// IsCeleryHeader reports whether k is one of the headers Celery's protocol
+// defines, which ToRawMessage writes itself, as opposed to a custom header.
+func IsCeleryHeader(k string) bool {
+	_, ok := celeryHeaders[k]
+	return ok
+}
+
+// celeryHeaders are the headers ToRawMessage writes, as Python Celery's
+// AMQP.as_task_v2 does.
+var celeryHeaders = map[string]struct{}{
+	"lang": {}, "task": {}, "id": {}, "shadow": {}, "eta": {}, "expires": {},
+	"group": {}, "group_index": {}, "retries": {}, "timelimit": {},
+	"root_id": {}, "parent_id": {}, "argsrepr": {}, "kwargsrepr": {},
+	"origin": {}, "ignore_result": {},
+}
+
 // brokerSet reports whether RabbitMQ sets header k on the messages it
 // delivers: dead-lettering history and the quorum queue delivery count. They
 // describe the delivery that arrived, not the republished message.

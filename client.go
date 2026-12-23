@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	neturl "net/url"
 	"time"
 
@@ -14,6 +15,7 @@ import (
 	"github.com/kgantsov/celerity/internal/protocol/celery"
 	"github.com/kgantsov/celerity/internal/redact"
 	internaltask "github.com/kgantsov/celerity/internal/task"
+	"github.com/kgantsov/celerity/internal/taskctx"
 )
 
 // PublishOptions controls how a task is enqueued.
@@ -29,6 +31,13 @@ type PublishOptions struct {
 	// ReplyTo is the queue the worker should publish the result to.
 	// When a backend URL is configured it defaults to the task ID.
 	ReplyTo string
+	// Headers are custom message headers, such as "__metadata__", that the
+	// worker's handler can read (CurrentTask in Go, self.request in Python).
+	// Values must be types AMQP can carry: strings, numbers, bools, nil,
+	// []any, map[string]any (amqp.Table), time.Time, []byte. They override
+	// headers propagated with WithClientPropagateHeaders. A name Celery's
+	// protocol uses itself, such as "id" or "retries", is refused.
+	Headers map[string]any
 }
 
 // Task is returned by Publish and carries enough context to fetch the result.
@@ -45,6 +54,7 @@ type Client struct {
 	declareQueues     bool
 	publisherConfirms bool
 	maxMessageSize    int
+	propagateHeaders  []string
 	queueType         QueueType
 	queueTypes        map[string]QueueType
 	publisher         broker.Publisher
@@ -92,6 +102,19 @@ func WithClientDeclareQueues(declare bool) ClientOption {
 func WithClientPublisherConfirms(confirms bool) ClientOption {
 	return func(c *Client) {
 		c.publisherConfirms = confirms
+	}
+}
+
+// WithClientPropagateHeaders makes Publish copy the named headers from the
+// task running in its ctx, when called from a task handler, into the task it
+// publishes, the way Python services carry a request context such as
+// "__metadata__" from task to task with Celery signals. A header the running
+// task did not arrive with is skipped, and PublishOptions.Headers overrides a
+// propagated one. Connect refuses a name Celery's protocol uses itself; the
+// lineage headers root_id and parent_id are set without this option.
+func WithClientPropagateHeaders(names ...string) ClientOption {
+	return func(c *Client) {
+		c.propagateHeaders = append(c.propagateHeaders, names...)
 	}
 }
 
@@ -176,6 +199,11 @@ func NewClient(brokerURL string, opts ...ClientOption) *Client {
 // Connect establishes the broker and (if configured) backend connections.
 // Must be called before Publish.
 func (c *Client) Connect() error {
+	for _, k := range c.propagateHeaders {
+		if celery.IsCeleryHeader(k) {
+			return fmt.Errorf("cannot propagate header %q: Celery's protocol sets it", k)
+		}
+	}
 	cfg, err := c.brokerConfig()
 	if err != nil {
 		return err
@@ -235,6 +263,10 @@ func (c *Client) Close(ctx context.Context) {
 func (c *Client) Publish(
 	ctx context.Context, taskName string, opts PublishOptions,
 ) (*Task, error) {
+	headers, err := c.taskHeaders(ctx, opts.Headers)
+	if err != nil {
+		return nil, err
+	}
 	if c.publisher == nil {
 		return nil, ErrNotConnected
 	}
@@ -255,6 +287,7 @@ func (c *Client) Publish(
 		Kwargs:        opts.Kwargs,
 		ReplyTo:       opts.ReplyTo,
 		CorrelationId: taskID,
+		Headers:       headers,
 	}
 	if t.ReplyTo == "" && c.backendURL != "" {
 		t.ReplyTo = taskID
@@ -282,6 +315,38 @@ func (c *Client) Publish(
 		ctx, "task published", "task", taskName, "id", taskID, "queue", queue,
 	)
 	return &Task{ID: taskID, backend: c.backend}, nil
+}
+
+// taskHeaders returns the headers, besides Celery's own, of a task published
+// with ctx: the lineage of the task running in ctx (a task published from a
+// handler is that task's child, as in Celery) and the headers propagated
+// from it, then custom. Nil when there are none.
+func (c *Client) taskHeaders(ctx context.Context, custom map[string]any) (map[string]any, error) {
+	for k := range custom {
+		if celery.IsCeleryHeader(k) {
+			return nil, fmt.Errorf("cannot set header %q: Celery's protocol sets it", k)
+		}
+	}
+	parent, inTask := taskctx.From(ctx)
+	if !inTask && len(custom) == 0 {
+		return nil, nil
+	}
+	headers := make(map[string]any, len(custom)+len(c.propagateHeaders)+2)
+	if inTask {
+		for _, k := range c.propagateHeaders {
+			if v, ok := parent.Headers[k]; ok {
+				headers[k] = v
+			}
+		}
+		rootID := parent.RootID
+		if rootID == "" {
+			rootID = parent.ID
+		}
+		headers["root_id"] = rootID
+		headers["parent_id"] = parent.ID
+	}
+	maps.Copy(headers, custom)
+	return headers, nil
 }
 
 // brokerConfig builds the publisher's broker config from the client options,

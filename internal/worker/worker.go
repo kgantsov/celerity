@@ -13,6 +13,7 @@ import (
 	"github.com/kgantsov/celerity/internal/protocol/celery"
 	"github.com/kgantsov/celerity/internal/registry"
 	"github.com/kgantsov/celerity/internal/task"
+	"github.com/kgantsov/celerity/internal/taskctx"
 )
 
 type WorkerConfig struct {
@@ -98,7 +99,7 @@ func (w *Worker) Start(ctx context.Context) {
 					tk.Delivery.Ack(false)
 				}
 
-				execCtx := ctxlog.With(w.ctx, logger)
+				execCtx := taskctx.With(ctxlog.With(w.ctx, logger), taskInfo(tk))
 				result, err := w.registry.Execute(execCtx, tk.Task, tk.Args, tk.Kwargs)
 
 				// cleanupCtx is intentionally detached from w.ctx: cleanup
@@ -125,6 +126,21 @@ func (w *Worker) Start(ctx context.Context) {
 			}
 		}
 	}()
+}
+
+// taskInfo describes tk for its handler's context.
+func taskInfo(tk *task.Task) taskctx.Info {
+	rootID, _ := tk.Headers["root_id"].(string)
+	parentID, _ := tk.Headers["parent_id"].(string)
+	return taskctx.Info{
+		ID:       tk.ID,
+		Name:     tk.Task,
+		Queue:    tk.QueueName,
+		Retries:  int(tk.RetryCount),
+		RootID:   rootID,
+		ParentID: parentID,
+		Headers:  tk.Headers,
+	}
 }
 
 // handleFailure settles a task whose execution failed: it retries the task

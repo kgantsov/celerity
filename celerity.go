@@ -13,6 +13,7 @@ import (
 	"github.com/kgantsov/celerity/internal/protocol/celery"
 	"github.com/kgantsov/celerity/internal/redact"
 	"github.com/kgantsov/celerity/internal/registry"
+	"github.com/kgantsov/celerity/internal/taskctx"
 	"github.com/kgantsov/celerity/internal/worker"
 )
 
@@ -21,6 +22,21 @@ import (
 // Falls back to slog.Default() when called outside a task.
 func Logger(ctx context.Context) *slog.Logger {
 	return ctxlog.From(ctx)
+}
+
+// TaskInfo describes the task a handler is running: its ID, name, queue,
+// retry count, lineage (RootID, ParentID) and every header of the message it
+// arrived in. Header values are as the AMQP library decoded them: a Python
+// dict arrives as amqp.Table (map[string]any), a list as []any, an int as
+// one of int8 to int64.
+type TaskInfo = taskctx.Info
+
+// CurrentTask returns the task running in ctx, as given to a task handler
+// that takes a context.Context first, and false outside a task handler. Its
+// Headers are a copy, free to change. Pass the same ctx to Client.Publish to
+// publish a child task: see WithClientPropagateHeaders.
+func CurrentTask(ctx context.Context) (TaskInfo, bool) {
+	return taskctx.From(ctx)
 }
 
 type Config struct {

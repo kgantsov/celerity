@@ -28,7 +28,7 @@ type Task struct {
 	RetryCount    int8
 	// Headers are the headers of the message the task arrived in, kept so
 	// that a retry republishes them (root_id, parent_id, group, timelimit,
-	// expires, custom headers, ...) as Celery's Task.retry does. Nil for a
-	// task published here.
+	// expires, custom headers, ...) as Celery's Task.retry does. For a task
+	// the client publishes, they are its custom headers and lineage, if any.
 	Headers map[string]any
 }

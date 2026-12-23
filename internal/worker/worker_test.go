@@ -15,6 +15,8 @@ import (
 	celery "github.com/kgantsov/celerity/internal/protocol/celery"
 	"github.com/kgantsov/celerity/internal/registry"
 	"github.com/kgantsov/celerity/internal/task"
+	"github.com/kgantsov/celerity/internal/taskctx"
+	amqp "github.com/rabbitmq/amqp091-go"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
@@ -290,6 +292,39 @@ func TestWorker_unparseableMessageIsRejected(t *testing.T) {
 			delivery.AssertNotCalled(t, "Nack", mock.Anything)
 		})
 	}
+}
+
+// A handler that takes a context.Context sees the task it runs: its ID,
+// name, queue, retry count, lineage and headers, custom ones included.
+func TestWorker_handlerSeesTaskInfo(t *testing.T) {
+	var got taskctx.Info
+	var ok bool
+	reg := registry.NewTaskRegistry(slog.Default())
+	require.NoError(t, reg.Register("tasks.child", func(ctx context.Context) error {
+		got, ok = taskctx.From(ctx)
+		return nil
+	}, []string{}))
+
+	delivery := &MockDelivery{}
+	delivery.On("Ack", false).Return(nil)
+	msg := newTestMsg(t, "tasks.child", []any{}, map[string]any{}, delivery, "", "", 1)
+	msg.Queue = "jobs"
+	metadata := amqp.Table{"request_id": "req-1"}
+	msg.Headers["root_id"] = "root-task"
+	msg.Headers["parent_id"] = "parent-task"
+	msg.Headers["__metadata__"] = metadata
+	mb := &MockBackend{}
+	mb.On("SetResult", mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil)
+	runWorkerJob(t, reg, msg, WorkerConfig{Count: 1}, &MockBroker{}, mb)
+
+	require.True(t, ok)
+	assert.Equal(t, "test-id", got.ID)
+	assert.Equal(t, "tasks.child", got.Name)
+	assert.Equal(t, "jobs", got.Queue)
+	assert.Equal(t, 1, got.Retries)
+	assert.Equal(t, "root-task", got.RootID)
+	assert.Equal(t, "parent-task", got.ParentID)
+	assert.Equal(t, metadata, got.Headers["__metadata__"])
 }
 
 // AcksLate=false: delivery is acked before execution regardless of outcome.

@@ -13,6 +13,7 @@ A Go implementation of a [Celery](https://docs.celeryq.dev/)-compatible task que
 - Automatic retries with configurable per-task retry limit
 - Graceful shutdown with bounded timeouts
 - Structured logging via `log/slog` with task-scoped context
+- Task context in handlers (`CurrentTask`: ID, retries, lineage, headers) and custom headers, propagated from task to task like a Python request context
 
 ## Requirements
 
@@ -254,6 +255,7 @@ Without `WithBackendURL`, task results are silently discarded by the worker.
 | `WithClientQueueTypeFor(queue, t)` | — | Type for one queue, overriding `WithClientQueueType`. |
 | `WithClientPublisherConfirms(bool)` | `false` | `Publish` waits for RabbitMQ's publisher confirm and returns `ErrNotConfirmed` without one. |
 | `WithClientMaxMessageSize(bytes)` | `16 << 20` (16 MiB) | `Publish` refuses a larger message body with `ErrMessageTooLarge` instead of sending it. Match RabbitMQ's `max_message_size`; `0` turns the check off. |
+| `WithClientPropagateHeaders(names...)` | none | `Publish` called with a task handler's `ctx` copies these headers (e.g. `__metadata__`) from the running task into the task it publishes. See [Task context and headers](#task-context-and-headers). |
 
 ## Registering tasks
 
@@ -293,6 +295,33 @@ c.RegisterTask("hello.reindex_file", ReindexFileTask, []string{"file_id"})
 
 Handlers that don't need logging can omit `ctx` entirely — the signature is unchanged and the feature is strictly opt-in.
 
+## Task context and headers
+
+A handler that takes `context.Context` first can read the task it runs with `celerity.CurrentTask(ctx)`: its ID, name, queue, retry count, lineage (`RootID`, `ParentID`) and every header of the message it arrived in, custom ones such as `__metadata__` included. Header values are as the AMQP library decoded them: a Python `dict` arrives as `amqp.Table` (a `map[string]any`), a `list` as `[]any`, an `int` as one of `int8` to `int64`.
+
+```go
+func ReindexFileTask(ctx context.Context, fileID string) error {
+    task, _ := celerity.CurrentTask(ctx)
+    meta, _ := task.Headers["__metadata__"].(amqp.Table)
+    celerity.Logger(ctx).Info("reindexing", "attempt", task.Retries+1, "request_id", meta["request_id"])
+    return nil
+}
+```
+
+`PublishOptions.Headers` sets custom headers on a published task; Python handlers read them from `self.request`. Celery's own header names (`id`, `retries`, `root_id`, …) are refused.
+
+Pass the handler's `ctx` to `Client.Publish` to publish a child task. As in Celery, its `parent_id` is the running task and its `root_id` the running task's root. Python services usually carry a request context from task to task with Celery signals; `WithClientPropagateHeaders` does the same, copying the named headers from the running task, unchanged, into every task published with its `ctx`:
+
+```go
+client := celerity.NewClient(brokerURL, celerity.WithClientPropagateHeaders("__metadata__"))
+
+func ProcessJobTask(ctx context.Context, jobID string) error {
+    // The child carries this task's __metadata__, root_id and, as parent_id, its ID.
+    _, err := client.Publish(ctx, "jobs.update_parent", celerity.PublishOptions{Args: []any{jobID}})
+    return err
+}
+```
+
 ## Retries
 
 To retry a failed task, return a `*celerity.RetryError` from the handler:
@@ -313,7 +342,7 @@ If the republish fails (RabbitMQ is unreachable or blocked, an attempt takes lon
 ## Project layout
 
 ```
-celerity.go              # Worker API: NewCelerity, Start, Stop, RegisterTask, Logger
+celerity.go              # Worker API: NewCelerity, Start, Stop, RegisterTask, Logger, CurrentTask
 client.go                # Publisher API: NewClient, Connect, Publish, GetResult, Close
 internal/
   backend/               # Result backend interface + RabbitMQ implementation
@@ -324,6 +353,7 @@ internal/
   registry/              # Task name → handler function mapping (reflection-based)
   worker/                # Dispatcher + worker pool
   task/                  # Task struct
+  taskctx/               # Context key for the running task's details (CurrentTask)
 _examples/worker/        # Runnable worker example
 _examples/client/        # Runnable publisher + result retrieval example
 _examples/python_worker/ # Python Celery worker for checking Go → Python interop

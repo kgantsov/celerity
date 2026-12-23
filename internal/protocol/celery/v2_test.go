@@ -242,6 +242,18 @@ func TestV2_ToRawMessage_emptyRootIDIsReplaced(t *testing.T) {
 	assert.Equal(t, "id", msg.Headers["root_id"])
 }
 
+func TestIsCeleryHeader_coversEveryHeaderToRawMessageWrites(t *testing.T) {
+	p := newV2(t)
+
+	msg, err := p.ToRawMessage(&task.Task{ID: "id", Task: "tasks.ping"})
+	require.NoError(t, err)
+
+	for k := range msg.Headers {
+		assert.True(t, IsCeleryHeader(k), k)
+	}
+	assert.False(t, IsCeleryHeader("__metadata__"))
+}
+
 func TestV2_ToRawMessage_newTaskIsItsOwnRoot(t *testing.T) {
 	p := newV2(t)
 
